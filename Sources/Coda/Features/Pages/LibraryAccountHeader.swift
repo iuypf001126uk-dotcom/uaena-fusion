@@ -106,53 +106,41 @@ struct LibraryAccountHeader: View {
     /// 页面不可见/后台/减动效时停传感器与动画时钟，防功耗。
     private var avatarRow: some View {
         let count = max(selectedProviders.count, 1)
-        // 173 流体范围只限原头像排本身（count×88+间距，居中），
-        // 不用整页宽度——iPad 横屏整页约 1100pt 会把头像甩散全屏。
-        let rowWidth = CGFloat(count) * 88 + CGFloat(count - 1) * 12
-        let available = min(width > 0 ? width : 360, rowWidth)
-        let itemWidth = min(88, max(62, (available - CGFloat(count - 1) * 12) / CGFloat(count)))
-        let side = min(72, max(52, itemWidth - 14))
-        // 175: physics area is tall enough for a real fall to the bottom and
-        // free up/down travel (was itemHeight+18: only 18pt of vertical
-        // travel, avatars hung mid-air). Labels live in a fixed row below
-        // the physics area so moving avatars never press over the text.
-        let areaHeight = side + 92
+        // 176: restore the original full header width as the fluid area
+        // (173 narrowed it to the avatar row itself and the user found the
+        // range too small). Cap only very wide iPad layouts so avatars do
+        // not scatter across a 1100pt screen.
+        let available = min(width > 0 ? width : 360, 760)
+        let itemWidth = min(92, max(66, (available - CGFloat(count - 1) * 12) / CGFloat(count)))
+        let side = min(72, max(52, itemWidth - 16))
+        // Avatar + platform name move as one unit (user: the name must not
+        // stay fixed while the avatar drifts away from it).
+        let itemHeight = side + 24
+        let areaHeight = itemHeight + 108
+        let item = CGSize(width: itemWidth, height: itemHeight)
         let running = headerVisible && scenePhase == .active && !reduceMotion && fluidAwake
         let fps = DisplayRefreshPolicy.currentCadence(for: .interactive).preferredFPS
-        return VStack(spacing: 6) {
-            TimelineView(.animation(minimumInterval: 1.0 / Double(fps), paused: !running)) { context in
-                ZStack {
-                    ForEach(Array(selectedProviders.enumerated()), id: \.element) { index, provider in
-                        avatarItem(provider, side: side, itemWidth: itemWidth)
-                            .scaleEffect(x: fluid.squeeze(at: index).width,
-                                         y: fluid.squeeze(at: index).height)
-                            .offset(fluid.offset(at: index))
-                    }
-                }
-                .frame(width: available, height: areaHeight)
-                .onChange(of: context.date) { _ in
-                    fluid.step(now: context.date, count: count,
-                               area: CGSize(width: available, height: areaHeight),
-                               item: CGSize(width: side, height: side))
+        return TimelineView(.animation(minimumInterval: 1.0 / Double(fps), paused: !running)) { context in
+            ZStack {
+                ForEach(Array(selectedProviders.enumerated()), id: \.element) { index, provider in
+                    avatarItem(provider, side: side, itemWidth: itemWidth, itemHeight: itemHeight)
+                        // offset() advances physics for this frame before
+                        // reading positions (stepping in onChange lagged a
+                        // frame and juddered); advance is date-idempotent.
+                        .offset(fluid.offset(at: index, date: context.date, count: count,
+                                             area: CGSize(width: available, height: areaHeight),
+                                             item: item))
+                        .scaleEffect(x: fluid.squeeze(at: index).width,
+                                     y: fluid.squeeze(at: index).height)
                 }
             }
-            HStack(spacing: 12) {
-                ForEach(selectedProviders, id: \.self) { provider in
-                    Text(provider.name)
-                        .font(.system(size: 13, weight: provider == currentProvider ? .bold : .regular))
-                        .foregroundStyle(provider == currentProvider ? Color.primary : Color.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .frame(width: itemWidth)
-                }
-            }
-            .frame(width: available)
+            .frame(width: available, height: areaHeight)
         }
         .onAppear {
             headerVisible = true
-            fluid.step(now: Date(), count: count,
-                       area: CGSize(width: available, height: areaHeight),
-                       item: CGSize(width: side, height: side))
+            fluid.advance(to: Date(), count: count,
+                          area: CGSize(width: available, height: areaHeight),
+                          item: item)
             fluid.onAwakeChange = { awake in fluidAwake = awake }; fluid.setActive(scenePhase == .active && !reduceMotion)
         }
         .onDisappear {
@@ -169,12 +157,13 @@ struct LibraryAccountHeader: View {
     }
 
     private func avatarItem(_ provider: MusicProvider, side: CGFloat,
-                            itemWidth: CGFloat) -> some View {
+                            itemWidth: CGFloat, itemHeight: CGFloat) -> some View {
         let isCurrent = provider == currentProvider
         let accountEntry = entry(for: provider)
         return Button {
             select(provider)
         } label: {
+            VStack(spacing: 4) {
             ZStack(alignment: .bottomTrailing) {
                     Group {
                         if let url = accountEntry?.avatarURL.flatMap(URL.init(string:)) {
@@ -196,6 +185,14 @@ struct LibraryAccountHeader: View {
                         .offset(x: 4, y: 4)
             }
             .frame(width: side, height: side)
+            Text(provider.name)
+                .font(.system(size: 13, weight: isCurrent ? .bold : .regular))
+                .foregroundStyle(isCurrent ? Color.primary : Color.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(width: itemWidth)
+            }
+            .frame(width: itemWidth, height: itemHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -336,7 +333,11 @@ final class FluidAvatarEngine {
     var onAwakeChange: ((Bool) -> Void)?
     private(set) var isSettled = false
     private var positions: [CGPoint] = []
+    private var previousPositions: [CGPoint] = []
     private var velocities: [CGVector] = []
+    private var accumulator: TimeInterval = 0
+    private var lastAdvance: Date?
+    private var smoothedGravity = CGVector(dx: 0, dy: 0)
     private var squeezes: [CGSize] = []
     private var lastStep: Date?
     private var gravity = CGVector(dx: 0, dy: 0)
@@ -346,11 +347,22 @@ final class FluidAvatarEngine {
     private let motion = CMMotionManager()
     #endif
 
+    func offset(at index: Int, date: Date, count: Int, area: CGSize, item: CGSize) -> CGSize {
+        advance(to: date, count: count, area: area, item: item)
+        return offset(at: index)
+    }
     func offset(at index: Int) -> CGSize {
         guard positions.indices.contains(index) else { return .zero }
-        return CGSize(width: positions[index].x - areaSize.width / 2,
-                      height: positions[index].y - areaSize.height / 2)
+        // Render interpolation between fixed physics steps: motion stays
+        // smooth at any display rate instead of stepping at physics rate.
+        let alpha = min(max(accumulator / Self.fixedStep, 0), 1)
+        let prev = previousPositions.indices.contains(index) ? previousPositions[index] : positions[index]
+        let x = prev.x + (positions[index].x - prev.x) * alpha
+        let y = prev.y + (positions[index].y - prev.y) * alpha
+        return CGSize(width: x - areaSize.width / 2,
+                      height: y - areaSize.height / 2)
     }
+    private static let fixedStep: TimeInterval = 1.0 / 240
     func squeeze(at index: Int) -> CGSize {
         squeezes.indices.contains(index) ? squeezes[index] : CGSize(width: 1, height: 1)
     }
@@ -358,6 +370,8 @@ final class FluidAvatarEngine {
         velocities = velocities.map { _ in .zero }
         squeezes = squeezes.map { _ in CGSize(width: 1, height: 1) }
         lastStep = nil
+        accumulator = 0
+        previousPositions = positions
         setSettled(true)
     }
     private func setSettled(_ settled: Bool) {
@@ -372,14 +386,25 @@ final class FluidAvatarEngine {
             motion.deviceMotionUpdateInterval = 1.0 / 60
             motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
                 guard let self, let g = data?.gravity else { return }
-                self.gravity = Self.screenGravity(g)
+                // Low-pass the gravity vector: raw 60Hz samples step the
+                // force direction every callback and read as judder.
+                let raw = Self.screenGravity(g)
+                if hypot(self.smoothedGravity.dx, self.smoothedGravity.dy) < 0.01 {
+                    self.smoothedGravity = raw
+                } else {
+                    self.smoothedGravity.dx += (raw.dx - self.smoothedGravity.dx) * 0.22
+                    self.smoothedGravity.dy += (raw.dy - self.smoothedGravity.dy) * 0.22
+                }
+                self.gravity = self.smoothedGravity
                 // 摇晃跟随：用户加速度给冲量，头像随晃动滚动。
                 if let ua = data?.userAcceleration {
                     let a = Self.screenGravity(ua)
-                    if hypot(a.dx, a.dy) > 0.08 {
+                    let mag = hypot(a.dx, a.dy)
+                    if mag > 0.08 {
+                        let scale = min(mag, 1.2) / mag * 34
                         for i in self.velocities.indices {
-                            self.velocities[i].dx += a.dx * 60
-                            self.velocities[i].dy += a.dy * 60
+                            self.velocities[i].dx += a.dx * scale
+                            self.velocities[i].dy += a.dy * scale
                         }
                         self.setSettled(false)
                     }
@@ -413,55 +438,72 @@ final class FluidAvatarEngine {
     }
     #endif
 
-    func step(now: Date, count: Int, area: CGSize, item: CGSize) {
-        guard count > 0, area.width > 0, area.height > 0 else { return }
-        // 区域尺寸显著变化（旋转/宽度迟到）按比例缩放位置，不跳变不甩出。
+    /// Fixed-timestep physics (240Hz substeps, 3 items: negligible CPU)
+    /// decoupled from render rate, with interpolation in offset(at:).
+    /// Variable-dt integration at display rate juddered whenever a frame
+    /// landed early/late. Returns true; idempotent for a repeated date.
+    @discardableResult
+    func advance(to now: Date, count: Int, area: CGSize, item: CGSize) -> Bool {
+        guard count > 0, area.width > 0, area.height > 0 else { return true }
         if areaSize.width > 0, areaSize.height > 0,
            abs(area.width - areaSize.width) > 1 || abs(area.height - areaSize.height) > 1,
            positions.count == count {
             let sx = area.width / areaSize.width, sy = area.height / areaSize.height
             positions = positions.map { CGPoint(x: $0.x * sx, y: $0.y * sy) }
+            previousPositions = positions
             setSettled(false)
         }
         areaSize = area
         if positions.count != count {
-            // 初始散布在范围内（非固定排位），随后完全自由流动。
             positions = (0..<count).map { i in
                 let fx = count == 1 ? 0.5 : 0.14 + 0.72 * CGFloat(i) / CGFloat(count - 1)
-                let fy: CGFloat = i % 2 == 0 ? 0.22 : 0.40
+                let fy: CGFloat = i % 2 == 0 ? 0.20 : 0.38
                 return CGPoint(x: area.width * fx, y: area.height * fy)
             }
+            previousPositions = positions
             velocities = Array(repeating: .zero, count: count)
             squeezes = Array(repeating: CGSize(width: 1, height: 1), count: count)
-            lastStep = now
+            lastAdvance = now
+            accumulator = 0
             setSettled(false)
-            return
+            return true
         }
-        if isSettled { lastStep = now; return }
-        let dt = min(max(now.timeIntervalSince(lastStep ?? now), 0), 1.0 / 30)
-        lastStep = now
-        guard dt > 0 else { return }
-        // 173 重力掉落（用户定版）：无浮力，头像受重力往下掉落堆叠，
-        // 倾斜随重力方向滚动，摇晃由 userAcceleration 冲量跟随。
+        guard !isSettled else { lastAdvance = now; accumulator = 0; previousPositions = positions; return true }
+        let elapsed = min(max(now.timeIntervalSince(lastAdvance ?? now), 0), 0.1)
+        lastAdvance = now
+        accumulator += elapsed
+        var steps = 0
+        while accumulator >= Self.fixedStep && steps < 32 {
+            previousPositions = positions
+            integrate(dt: Self.fixedStep, count: count, area: area, item: item)
+            accumulator -= Self.fixedStep
+            steps += 1
+            if isSettled { accumulator = 0; previousPositions = positions; break }
+        }
+        if steps == 32 { accumulator = 0 }
+        return true
+    }
+
+    private func integrate(dt: TimeInterval, count: Int, area: CGSize, item: CGSize) {
+        // 重力掉落：无浮力，头像受重力往下掉落堆叠，倾斜随重力滚动。
         for i in 0..<count {
             var v = velocities[i]
-            // Baseline gravity even before first motion sample / held flat:
-            // avatars must fall to the bottom, never hang mid-air.
             let g = hypot(gravity.dx, gravity.dy) < 0.05 ? CGVector(dx: 0, dy: 1) : gravity
             v.dx += g.dx * 1500 * dt
             v.dy += g.dy * 1500 * dt
-            let damp = pow(0.55, dt) // light drag: free, bouncy, still settles
+            let damp = pow(0.55, dt)
             v.dx *= damp; v.dy *= damp
             let speed = hypot(v.dx, v.dy)
             if speed > 620 { v.dx *= 620 / speed; v.dy *= 620 / speed }
             velocities[i] = v
             positions[i].x += v.dx * dt
             positions[i].y += v.dy * dt
-            squeezes[i] = CGSize(width: 1 + (squeezes[i].width - 1) * 0.82,
-                                 height: 1 + (squeezes[i].height - 1) * 0.82)
+            let decay = pow(0.001, dt) // frame-rate independent squeeze decay
+            squeezes[i] = CGSize(width: 1 + (squeezes[i].width - 1) * decay,
+                                 height: 1 + (squeezes[i].height - 1) * decay)
         }
-        // 碰撞：推开不重叠 + 挤压变形（沿法向压扁、切向鼓起）
-        let radius = item.width / 2 + 3
+        // 碰撞：按整体（头像+名字）宽度推开，名字互不压住
+        let radius = item.width / 2 + 2
         if count > 1 {
             for i in 0..<(count - 1) {
                 for j in (i + 1)..<count {
@@ -526,8 +568,28 @@ final class FluidAvatarEngine {
                 }
             }
         }
-        // 静止判定：速度全低且重力稳定 -> 停帧，倾斜变化再唤醒
+        // 静止判定：慢且已落到重力方向的边上才停帧，避免在空中
+        // 速度过零点误判静止、头像悬在中间。
         let maxSpeed = velocities.map { hypot($0.dx, $0.dy) }.max() ?? 0
-        if maxSpeed < 4 { setSettled(true) }
+        if maxSpeed < 5 {
+            let g = hypot(gravity.dx, gravity.dy) < 0.05 ? CGVector(dx: 0, dy: 1) : gravity
+            let resting = positions.allSatisfy { pos in
+                (g.dy > 0.3 && pos.y >= area.height - halfH - 2)
+                    || (g.dy < -0.3 && pos.y <= halfH + 2)
+                    || (g.dx > 0.3 && pos.x >= area.width - halfW - 2)
+                    || (g.dx < -0.3 && pos.x <= halfW + 2)
+                    || hypot(g.dx, g.dy) < 0.3
+            }
+            // Stacked on another avatar counts as resting too.
+            let stacked = count > 1 && positions.indices.allSatisfy { i in
+                positions[i].y >= area.height - halfH - 2
+                    || positions.indices.contains { j in
+                        j != i && positions[j].y > positions[i].y
+                            && hypot(positions[j].x - positions[i].x,
+                                     positions[j].y - positions[i].y) < radius * 2 + 2
+                    }
+            }
+            if resting || stacked { setSettled(true) }
+        }
     }
 }
