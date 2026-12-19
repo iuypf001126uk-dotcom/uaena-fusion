@@ -27,10 +27,14 @@ enum GlassSurfaceStyle {
     /// 降材质、加深面色，改深色半透明液态玻璃，白字保持清晰。
     // 175: clearly dark translucent liquid glass, one glance apart from
     // the old light-gray opaque face in IMG_6640.
-    static let bubbleMaterialOpacity = 0.06
-    static var bubbleFaceOpacity: Double { 0.56 + chromeExtraFaceOpacity }
+    // 177 用户定版「和导航栏一样的」：弹窗直接用导航栏同一套数值——
+    // systemUltraThinMaterialDark 等价的 ultraThinMaterial 全量 + 深色面
+    // faceOpacity(dark)=0.14，再加底栏同款 chromeExtraFaceOpacity。
+    // 旧 0.06 材质 + 0.62 黑面真机太黑（IMG_6645）。
+    static let bubbleMaterialOpacity = 1.0
+    static var bubbleFaceOpacity: Double { darkFaceOpacity + chromeExtraFaceOpacity }
     /// 音源优选等 sheet 的 tint 面（154 定版 0.38，强模糊防透底重叠）。
-    static var sheetTintOpacity: Double { 0.46 + chromeExtraFaceOpacity }
+    static var sheetTintOpacity: Double { bubbleFaceOpacity }
     /// 谱页/深色谱面底（曲谱六线谱面，与全局玻璃同源派生）。
     static var scoreSurfaceOpacity: Double { 0.49 + chromeExtraFaceOpacity }
     /// 未选中图标/文字不透明度硬标准，透明度再高也不降。
