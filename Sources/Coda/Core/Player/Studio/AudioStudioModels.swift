@@ -57,6 +57,10 @@ enum DeviceOptimizationProfile: String, Codable, CaseIterable, Identifiable, Sen
     case airPodsMaxStudio = "AirPods Max 旗舰参考"
     case studioHeadphones = "头戴监听耳机"
     case bluetoothSpeaker = "蓝牙音箱 / 车载"
+    // 177: generic reference calibrations, parameters written in-house
+    // (no third-party measurement data copied).
+    case inEarReference = "入耳参考校准"
+    case overEarReference = "头戴参考校准"
 
     var id: String { rawValue }
 
@@ -72,6 +76,8 @@ enum DeviceOptimizationProfile: String, Codable, CaseIterable, Identifiable, Sen
         case .airPodsMaxStudio: return "填补 4kHz 凹陷，还原旗舰母带空气感"
         case .studioHeadphones: return "Bauer bs2b 交叉馈送缓解头中效应，耐听自然"
         case .bluetoothSpeaker: return "低切防浑浊，增强动态与户外清晰度"
+        case .inEarReference: return "通用入耳校准：收低频隆起、补人声与齿音区"
+        case .overEarReference: return "通用头戴校准：平顺低频、补 4k 凹陷与空气感"
         }
     }
 
@@ -87,6 +93,8 @@ enum DeviceOptimizationProfile: String, Codable, CaseIterable, Identifiable, Sen
         case .airPodsMaxStudio: return "airpodsmax"
         case .studioHeadphones: return "headphones"
         case .bluetoothSpeaker: return "hifispeaker"
+        case .inEarReference: return "earbuds"
+        case .overEarReference: return "headphones"
         }
     }
 
@@ -115,6 +123,12 @@ enum DeviceOptimizationProfile: String, Codable, CaseIterable, Identifiable, Sen
             return [0.8, 0.6, 0.2, 0.0, 0.0, 0.2, 0.4, -0.4, 0.3, 0.6]
         case .bluetoothSpeaker:
             return [-2.0, 2.0, 1.5, -1.2, 0.5, 1.2, 1.8, 1.5, 1.2, 1.0]
+        case .inEarReference:
+            // In-house gentle correction toward a neutral in-ear balance.
+            return [1.5, 1.0, -0.5, -1.5, -0.5, 0.5, 1.5, 2.0, 1.5, 1.0]
+        case .overEarReference:
+            // In-house gentle correction toward a neutral over-ear balance.
+            return [1.0, 0.5, -0.5, -0.5, 0.0, 0.5, 1.5, 2.5, 1.5, 1.5]
         }
     }
 
@@ -128,7 +142,7 @@ enum DeviceOptimizationProfile: String, Codable, CaseIterable, Identifiable, Sen
         case .airPodsProHarman: return 0.16
         case .airPodsMaxStudio: return 0.08
         case .bluetoothSpeaker: return 0.18
-        case .none, .studioHeadphones: return 0
+        case .none, .studioHeadphones, .inEarReference, .overEarReference: return 0
         }
     }
 
@@ -148,6 +162,8 @@ enum DeviceOptimizationProfile: String, Codable, CaseIterable, Identifiable, Sen
         case .airPodsMaxStudio: return 0.24
         case .airPodsProHarman: return 0.18
         case .airPods: return 0.12
+        case .inEarReference: return 0.10
+        case .overEarReference: return 0.20
         default: return 0
         }
     }

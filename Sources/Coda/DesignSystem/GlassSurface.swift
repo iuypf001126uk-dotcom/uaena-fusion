@@ -35,6 +35,9 @@ enum GlassSurfaceStyle {
     static var scoreSurfaceOpacity: Double { 0.49 + chromeExtraFaceOpacity }
     /// 未选中图标/文字不透明度硬标准，透明度再高也不降。
     static let unselectedTextOpacity = 0.92
+    /// 177 液态玻璃可读性（借鉴 LastWave 思路、自写）：深色气泡/sheet 的
+    /// 边缘高光描边统一走这里，亮背景上也能分清玻璃边界，文字对比不降。
+    static var bubbleEdgeOpacity: Double { 0.16 + chromeExtraFaceOpacity }
 
     static func faceOpacity(dark: Bool) -> Double {
         dark ? darkFaceOpacity : lightFaceOpacity

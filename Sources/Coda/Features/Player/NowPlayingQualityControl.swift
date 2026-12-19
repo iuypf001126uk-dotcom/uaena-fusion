@@ -151,6 +151,8 @@ private struct QualityBubbleCard: View {
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var settings = SettingsManager.shared
     @Environment(\.dismiss) private var dismiss
+    /// 177 信号路径：实测码率（文件大小/时长），测不到就不显示，不编造。
+    @State private var measuredBitrate: Int?
 
     private var activeLevel: PlaybackQualityLevel {
         settings.usesCellularQuality ? settings.cellularPlaybackQuality
@@ -177,8 +179,102 @@ private struct QualityBubbleCard: View {
                          : String(format: "约 %.1f MB", mb)
     }
 
+
+    // MARK: - 177 信号路径（借鉴 LastWave 思路、自写；数据全来自现有播放状态）
+
+    private var servedQuality: AudioQuality? {
+        if let served = player.servedQuality.flatMap(AudioQuality.init(rawValue:)) { return served }
+        if case .quality(let level)? = player.audioQualityBadgeState { return AudioQuality(rawValue: level) }
+        return nil
+    }
+
+    private var signalSourceName: String? {
+        if player.playsDownloadedCopy { return String(localized: "已下载的文件") }
+        if player.playsCachedCopy { return String(localized: "已缓存的文件") }
+        if let external = player.externalSource, !external.isEmpty { return external }
+        return player.currentTrack?.provider.name
+    }
+
+    /// 实际音质低于当前偏好档 = 已降级（如实标注，不冒充偏好档）。
+    private var isDegraded: Bool {
+        guard !settings.alwaysHighestAudioQuality, let served = player.servedQuality else { return false }
+        return !AudioCache.serves(served, settings.preferredPlaybackQuality.rawValue)
+    }
+
+    private var signalWarning: String? {
+        guard let served = servedQuality else { return nil }
+        return AudioQualityOption(quality: served, title: "")
+            .checked(bitrate: measuredBitrate.map(Double.init)).warning
+    }
+
+    @ViewBuilder
+    private var signalPathHeader: some View {
+        if player.currentTrack != nil {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("信号路径")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer(minLength: 8)
+                    if isDegraded {
+                        Text("已降级")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.orange)
+                    }
+                }
+                Text(signalPathLine)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .lineLimit(2)
+                if let signalWarning {
+                    Text(signalWarning)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.red.opacity(0.9))
+                        .lineLimit(2)
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+            .task(id: signalPathKey) { await measureBitrate() }
+        }
+    }
+
+    private var signalPathLine: String {
+        var parts: [String] = []
+        if let signalSourceName { parts.append(signalSourceName) }
+        if let servedQuality {
+            parts.append(AudioQualityOption.unifiedTitle(quality: servedQuality))
+        } else if let title = player.externalQualityTitle, !title.isEmpty {
+            parts.append(title)
+        } else {
+            parts.append(String(localized: "音质未知"))
+        }
+        if let measuredBitrate { parts.append(PlaybackBitrate.title(measuredBitrate)) }
+        return parts.joined(separator: " · ")
+    }
+
+    private var signalPathKey: String {
+        [player.currentTrack.map { "\($0.id)" } ?? "", player.servedQuality ?? "",
+         player.externalSource ?? "", player.isSwitchingAudioQuality ? "switching" : ""]
+            .joined(separator: "|")
+    }
+
+    private func measureBitrate() async {
+        measuredBitrate = nil
+        guard !player.isSwitchingAudioQuality, let url = player.currentAudioURL else { return }
+        let duration = player.duration > 0 ? player.duration : (player.currentTrack?.duration ?? 0)
+        let measured = await PlaybackBitrate.average(of: url, duration: duration)
+        guard !Task.isCancelled else { return }
+        measuredBitrate = measured
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            signalPathHeader
+            separator
             ForEach(Array(PlaybackQualityLevel.allCases.enumerated()), id: \.element.id) { index, level in
                 if index > 0 { separator }
                 Button {
@@ -239,7 +335,7 @@ private struct QualityBubbleCard: View {
         .modifier(QualityBubbleCardBackground())
         .overlay {
             RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .strokeBorder(.white.opacity(0.18), lineWidth: 0.75)
+                .strokeBorder(.white.opacity(GlassSurfaceStyle.bubbleEdgeOpacity), lineWidth: 0.75)
         }
         .environment(\.colorScheme, .dark)
     }
