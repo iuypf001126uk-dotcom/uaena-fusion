@@ -165,6 +165,11 @@ enum AlternativeLyricsAPI {
         let selection = LyricsMatching.best(results, for: track)
         await onChecked?(source, selection != nil)
         guard let selection else { throw Failure.noMatch }
+        if source != .lrclib, Self.containsMask(selection.response),
+           let originals = try? await lrclib(track),
+           let unmasked = Self.unmask(selection, with: originals) {
+            return unmasked
+        }
         return selection
     }
 
@@ -210,7 +215,133 @@ enum AlternativeLyricsAPI {
         }
         try Task.checkCancellation()
         guard let selection = LyricsMatching.best(results, for: track) else { throw Failure.noMatch }
+        // 177 原版歌词：选中版含 ***** 打码（如 QQ 音乐源）时，用同轮已拉到
+        // 的 LRCLIB 原版对齐，只把被打码词换回原词，翻译/逐字不动。
+        if selection.source != .lrclib, Self.containsMask(selection.response) {
+            let originals = results.filter { $0.source == .lrclib }
+            if let unmasked = Self.unmask(selection, with: originals) { return unmasked }
+        }
         return selection
+    }
+
+
+    // MARK: - 177 原版歌词去打码（LRCLIB 对齐替换，失败回退原样）
+
+    private static let maskPattern = #"\*{3,}"#
+
+    static func containsMask(_ response: LyricResponse) -> Bool {
+        [response.lrc?.lyric, response.yrc?.lyric].compactMap { $0 }
+            .contains { $0.range(of: maskPattern, options: .regularExpression) != nil }
+    }
+
+    /// 只替换被打码的词：按时间戳对齐 LRCLIB 原版行，词数一致时逐词替换
+    /// 打码 token；不一致时整行换原版行（时间戳与翻译保留）。对齐不上
+    /// 的行保持来源原样，绝不猜词。返回 nil 表示没能去掉任何打码。
+    static func unmask(_ selection: LyricsSelection, with originals: [LyricsCandidate]) -> LyricsSelection? {
+        guard let lrc = selection.response.lrc?.lyric else { return nil }
+        // LRCLIB 原版行（时间, 文本），多候选合并、本身带打码的行不用。
+        var originalLines: [(time: Double, text: String)] = []
+        for candidate in originals {
+            guard let text = candidate.response.lrc?.lyric else { continue }
+            for line in LyricsParser.parseLRC(text) where line.text.range(of: maskPattern, options: .regularExpression) == nil {
+                originalLines.append((line.time, line.text))
+            }
+        }
+        guard !originalLines.isEmpty else { return nil }
+
+        var replacements: [(time: Double, words: [String])] = []
+        var changed = false
+        let newLRC = lrc.components(separatedBy: .newlines).map { raw -> String in
+            guard raw.range(of: maskPattern, options: .regularExpression) != nil,
+                  let parsed = LyricsParser.parseLRC(raw).first,
+                  let original = originalLines.min(by: { abs($0.time - parsed.time) < abs($1.time - parsed.time) }),
+                  abs(original.time - parsed.time) <= 1.5 else { return raw }
+            let maskedTokens = parsed.text.split(separator: " ").map(String.init)
+            let originalTokens = original.text.split(separator: " ").map(String.init)
+            var words: [String] = []
+            var rebuilt: String
+            if maskedTokens.count == originalTokens.count {
+                rebuilt = zip(maskedTokens, originalTokens).map { masked, word in
+                    if masked.range(of: maskPattern, options: .regularExpression) != nil {
+                        words.append(word)
+                        return masked.replacingOccurrences(of: maskPattern, with: word, options: .regularExpression)
+                    }
+                    return masked
+                }.joined(separator: " ")
+            } else {
+                // 词数对不上：整行用原版行，打码词按原版词序供逐字行替换。
+                rebuilt = original.text
+                words = originalTokens
+            }
+            guard rebuilt != parsed.text else { return raw }
+            changed = true
+            replacements.append((parsed.time, words))
+            let stamp = raw.prefix { $0 != "]" } + "]"
+            return stamp + rebuilt
+        }.joined(separator: "\n")
+        guard changed else { return nil }
+
+        // 逐字行（YRC/QRC 归一）里的打码按同一时间点的替换词顺序换回。
+        var newYRC = selection.response.yrc?.lyric
+        if let yrc = newYRC, yrc.range(of: maskPattern, options: .regularExpression) != nil {
+            newYRC = yrc.components(separatedBy: .newlines).map { raw -> String in
+                guard raw.range(of: maskPattern, options: .regularExpression) != nil else { return raw }
+                // YRC 行首 [startMS,duration]
+                let startMS = raw.dropFirst().prefix { $0 != "," }
+                guard let ms = Double(startMS) else { return raw }
+                let time = ms / 1000
+                guard let entry = replacements.min(by: { abs($0.time - time) < abs($1.time - time) }),
+                      abs(entry.time - time) <= 1.5 else { return raw }
+                var words = entry.words
+                var result = ""
+                var rest = Substring(raw)
+                while let range = rest.range(of: maskPattern, options: .regularExpression) {
+                    result += rest[..<range.lowerBound]
+                    result += words.isEmpty ? String(rest[range]) : words.removeFirst()
+                    rest = rest[range.upperBound...]
+                }
+                return result + rest
+            }.joined(separator: "\n")
+        }
+
+        // 翻译原汁原味：现有翻译未打码则原样保留（不弱化不删减）；翻译
+        // 本身被打码时，只对被恢复词做最小忠实补译（词典外不猜、保持原样）。
+        var newTranslation = selection.response.tlyric
+        if let translation = newTranslation?.lyric,
+           translation.range(of: maskPattern, options: .regularExpression) != nil {
+            let gloss: [String: String] = [
+                "bitch": "贱人", "bitches": "贱人们", "fuck": "他妈的", "fucking": "他妈的",
+                "shit": "狗屎", "damn": "该死", "nigga": "黑哥们", "niggas": "黑哥们",
+                "pussy": "骚货", "dick": "鸡巴", "ass": "屁股", "hoe": "婊子", "hoes": "婊子们",
+            ]
+            newTranslation = .init(lyric: translation.components(separatedBy: .newlines).map { raw in
+                guard raw.range(of: maskPattern, options: .regularExpression) != nil,
+                      let parsed = LyricsParser.parseLRC(raw).first,
+                      let entry = replacements.min(by: { abs($0.time - parsed.time) < abs($1.time - parsed.time) }),
+                      abs(entry.time - parsed.time) <= 1.5 else { return raw }
+                var words = entry.words.compactMap { gloss[$0.lowercased().trimmingCharacters(in: .punctuationCharacters)] }
+                var result = ""
+                var rest = Substring(raw)
+                while let range = rest.range(of: maskPattern, options: .regularExpression) {
+                    result += rest[..<range.lowerBound]
+                    result += words.isEmpty ? String(rest[range]) : words.removeFirst()
+                    rest = rest[range.upperBound...]
+                }
+                return result + rest
+            }.joined(separator: "\n"))
+        }
+
+        var response = LyricResponse(
+            lrc: .init(lyric: newLRC), tlyric: newTranslation,
+            romalrc: selection.response.romalrc,
+            yrc: newYRC.map { .init(lyric: $0) },
+            ytlrc: selection.response.ytlrc, yromalrc: selection.response.yromalrc,
+            lyricUser: selection.response.lyricUser, transUser: selection.response.transUser,
+            nolyric: selection.response.nolyric, uncollected: selection.response.uncollected)
+        response.pureMusic = selection.response.pureMusic
+        // TTML 若在会盖过 LRC 成为时间轴真源；打码版 TTML 不保留，走已去打码 LRC/YRC。
+        response.ttml = nil
+        return LyricsSelection(source: selection.source, response: response)
     }
 
     static func candidates(track: Track, source: LyricsSource) async throws -> [LyricsCandidate] {
