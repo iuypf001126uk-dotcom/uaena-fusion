@@ -459,16 +459,20 @@ enum FoliaThermalBudget {
     static func limits(
         thermalState: ProcessInfo.ThermalState,
         userLowPower: Bool,
-        isMobile: Bool
+        isMobile: Bool,
+        isPad: Bool = false
     ) -> Limits {
+        // 174 iPad 歌词动画减负（用户 2026-12-19 录屏+温度严重+主线程
+        // 卡顿 1544ms）：iPad 横屏全屏 WebGL 像素量远大于手机，DPR 上限
+        // 单独压低一档（特效不砍、温控降帧标准不变，手机端不动）。
         if userLowPower {
-            return Limits(maxDPR: isMobile ? 1.15 : 1.5, targetFPS: 24, forceLowPowerShader: true)
+            return Limits(maxDPR: isPad ? 1.0 : (isMobile ? 1.15 : 1.5), targetFPS: 24, forceLowPowerShader: true)
         }
         switch thermalState {
         case .nominal:
-            return Limits(maxDPR: isMobile ? 1.5 : 2.0, targetFPS: isMobile ? 45 : 60, forceLowPowerShader: false)
+            return Limits(maxDPR: isPad ? 1.25 : (isMobile ? 1.5 : 2.0), targetFPS: isMobile ? 45 : 60, forceLowPowerShader: false)
         case .fair:
-            return Limits(maxDPR: isMobile ? 1.35 : 1.75, targetFPS: isMobile ? 36 : 48, forceLowPowerShader: false)
+            return Limits(maxDPR: isPad ? 1.15 : (isMobile ? 1.35 : 1.75), targetFPS: isMobile ? 36 : 48, forceLowPowerShader: false)
         case .serious:
             return Limits(maxDPR: isMobile ? 1.15 : 1.5, targetFPS: 28, forceLowPowerShader: true)
         case .critical:
@@ -486,11 +490,20 @@ enum FoliaThermalBudget {
         #endif
     }
 
+    static var isCurrentPlatformPad: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        return false
+        #endif
+    }
+
     static func currentLimits(userLowPower: Bool) -> Limits {
         limits(
             thermalState: ProcessInfo.processInfo.thermalState,
             userLowPower: userLowPower,
-            isMobile: isCurrentPlatformMobile
+            isMobile: isCurrentPlatformMobile,
+            isPad: isCurrentPlatformPad
         )
     }
 
