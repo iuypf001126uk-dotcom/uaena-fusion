@@ -112,30 +112,47 @@ struct LibraryAccountHeader: View {
         let available = min(width > 0 ? width : 360, rowWidth)
         let itemWidth = min(88, max(62, (available - CGFloat(count - 1) * 12) / CGFloat(count)))
         let side = min(72, max(52, itemWidth - 14))
-        let itemHeight = side + 25
-        let areaHeight = itemHeight + 18
+        // 175: physics area is tall enough for a real fall to the bottom and
+        // free up/down travel (was itemHeight+18: only 18pt of vertical
+        // travel, avatars hung mid-air). Labels live in a fixed row below
+        // the physics area so moving avatars never press over the text.
+        let areaHeight = side + 92
         let running = headerVisible && scenePhase == .active && !reduceMotion && fluidAwake
-        return TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !running)) { context in
-            ZStack {
-                ForEach(Array(selectedProviders.enumerated()), id: \.element) { index, provider in
-                    avatarItem(provider, side: side, itemWidth: itemWidth)
-                        .scaleEffect(x: fluid.squeeze(at: index).width,
-                                     y: fluid.squeeze(at: index).height)
-                        .offset(fluid.offset(at: index))
+        let fps = DisplayRefreshPolicy.currentCadence(for: .interactive).preferredFPS
+        return VStack(spacing: 6) {
+            TimelineView(.animation(minimumInterval: 1.0 / Double(fps), paused: !running)) { context in
+                ZStack {
+                    ForEach(Array(selectedProviders.enumerated()), id: \.element) { index, provider in
+                        avatarItem(provider, side: side, itemWidth: itemWidth)
+                            .scaleEffect(x: fluid.squeeze(at: index).width,
+                                         y: fluid.squeeze(at: index).height)
+                            .offset(fluid.offset(at: index))
+                    }
+                }
+                .frame(width: available, height: areaHeight)
+                .onChange(of: context.date) { _ in
+                    fluid.step(now: context.date, count: count,
+                               area: CGSize(width: available, height: areaHeight),
+                               item: CGSize(width: side, height: side))
                 }
             }
-            .frame(width: available, height: areaHeight)
-            .onChange(of: context.date) { _ in
-                fluid.step(now: context.date, count: count,
-                           area: CGSize(width: available, height: areaHeight),
-                           item: CGSize(width: itemWidth, height: itemHeight))
+            HStack(spacing: 12) {
+                ForEach(selectedProviders, id: \.self) { provider in
+                    Text(provider.name)
+                        .font(.system(size: 13, weight: provider == currentProvider ? .bold : .regular))
+                        .foregroundStyle(provider == currentProvider ? Color.primary : Color.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .frame(width: itemWidth)
+                }
             }
+            .frame(width: available)
         }
         .onAppear {
             headerVisible = true
             fluid.step(now: Date(), count: count,
                        area: CGSize(width: available, height: areaHeight),
-                       item: CGSize(width: itemWidth, height: itemHeight))
+                       item: CGSize(width: side, height: side))
             fluid.onAwakeChange = { awake in fluidAwake = awake }; fluid.setActive(scenePhase == .active && !reduceMotion)
         }
         .onDisappear {
@@ -158,8 +175,7 @@ struct LibraryAccountHeader: View {
         return Button {
             select(provider)
         } label: {
-            VStack(spacing: 6) {
-                ZStack(alignment: .bottomTrailing) {
+            ZStack(alignment: .bottomTrailing) {
                     Group {
                         if let url = accountEntry?.avatarURL.flatMap(URL.init(string:)) {
                             CachedAsyncImage(url: url) { placeholder(side: side) }
@@ -178,14 +194,8 @@ struct LibraryAccountHeader: View {
                         .background(Circle().fill(.background))
                         .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
                         .offset(x: 4, y: 4)
-                }
-                Text(provider.name)
-                    .font(.system(size: 13, weight: isCurrent ? .bold : .regular))
-                    .foregroundStyle(isCurrent ? Color.primary : Color.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
             }
-            .frame(width: itemWidth)
+            .frame(width: side, height: side)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -359,23 +369,23 @@ final class FluidAvatarEngine {
         #if os(iOS)
         if active {
             guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
-            motion.deviceMotionUpdateInterval = 1.0 / 20
+            motion.deviceMotionUpdateInterval = 1.0 / 60
             motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
                 guard let self, let g = data?.gravity else { return }
                 self.gravity = Self.screenGravity(g)
                 // 摇晃跟随：用户加速度给冲量，头像随晃动滚动。
                 if let ua = data?.userAcceleration {
                     let a = Self.screenGravity(ua)
-                    if hypot(a.dx, a.dy) > 0.18 {
+                    if hypot(a.dx, a.dy) > 0.08 {
                         for i in self.velocities.indices {
-                            self.velocities[i].dx += a.dx * 240
-                            self.velocities[i].dy += a.dy * 240
+                            self.velocities[i].dx += a.dx * 60
+                            self.velocities[i].dy += a.dy * 60
                         }
                         self.setSettled(false)
                     }
                 }
                 if hypot(self.gravity.dx - self.lastGravity.dx,
-                         self.gravity.dy - self.lastGravity.dy) > 0.04 {
+                         self.gravity.dy - self.lastGravity.dy) > 0.015 {
                     self.lastGravity = self.gravity
                     self.setSettled(false)
                 }
@@ -418,7 +428,7 @@ final class FluidAvatarEngine {
             // 初始散布在范围内（非固定排位），随后完全自由流动。
             positions = (0..<count).map { i in
                 let fx = count == 1 ? 0.5 : 0.14 + 0.72 * CGFloat(i) / CGFloat(count - 1)
-                let fy: CGFloat = i % 2 == 0 ? 0.38 : 0.62
+                let fy: CGFloat = i % 2 == 0 ? 0.22 : 0.40
                 return CGPoint(x: area.width * fx, y: area.height * fy)
             }
             velocities = Array(repeating: .zero, count: count)
@@ -428,19 +438,22 @@ final class FluidAvatarEngine {
             return
         }
         if isSettled { lastStep = now; return }
-        let dt = min(max(now.timeIntervalSince(lastStep ?? now), 0), 1.0 / 20)
+        let dt = min(max(now.timeIntervalSince(lastStep ?? now), 0), 1.0 / 30)
         lastStep = now
         guard dt > 0 else { return }
         // 173 重力掉落（用户定版）：无浮力，头像受重力往下掉落堆叠，
         // 倾斜随重力方向滚动，摇晃由 userAcceleration 冲量跟随。
         for i in 0..<count {
             var v = velocities[i]
-            v.dx += gravity.dx * 900 * dt
-            v.dy += gravity.dy * 900 * dt
-            let damp = pow(0.25, dt) // 水中拖曳
+            // Baseline gravity even before first motion sample / held flat:
+            // avatars must fall to the bottom, never hang mid-air.
+            let g = hypot(gravity.dx, gravity.dy) < 0.05 ? CGVector(dx: 0, dy: 1) : gravity
+            v.dx += g.dx * 1500 * dt
+            v.dy += g.dy * 1500 * dt
+            let damp = pow(0.55, dt) // light drag: free, bouncy, still settles
             v.dx *= damp; v.dy *= damp
             let speed = hypot(v.dx, v.dy)
-            if speed > 320 { v.dx *= 320 / speed; v.dy *= 320 / speed }
+            if speed > 620 { v.dx *= 620 / speed; v.dy *= 620 / speed }
             velocities[i] = v
             positions[i].x += v.dx * dt
             positions[i].y += v.dy * dt
@@ -448,7 +461,7 @@ final class FluidAvatarEngine {
                                  height: 1 + (squeezes[i].height - 1) * 0.82)
         }
         // 碰撞：推开不重叠 + 挤压变形（沿法向压扁、切向鼓起）
-        let radius = item.width / 2
+        let radius = item.width / 2 + 3
         if count > 1 {
             for i in 0..<(count - 1) {
                 for j in (i + 1)..<count {
@@ -467,7 +480,7 @@ final class FluidAvatarEngine {
                         let rel = (velocities[j].dx - velocities[i].dx) * nx
                             + (velocities[j].dy - velocities[i].dy) * ny
                         if rel < 0 {
-                            let impulse = -rel * 0.55
+                            let impulse = -rel * 0.72
                             velocities[i].dx -= impulse * nx; velocities[i].dy -= impulse * ny
                             velocities[j].dx += impulse * nx; velocities[j].dy += impulse * ny
                             let squash = min(0.16, -rel / 900)
@@ -488,33 +501,33 @@ final class FluidAvatarEngine {
                 positions[i].x = halfW
                 if velocities[i].dx < 0 {
                     squeezes[i].width = 1 - min(0.14, -velocities[i].dx / 1400)
-                    velocities[i].dx = -velocities[i].dx * 0.5
+                    velocities[i].dx = -velocities[i].dx * 0.62
                 }
             }
             if positions[i].x > area.width - halfW {
                 positions[i].x = area.width - halfW
                 if velocities[i].dx > 0 {
                     squeezes[i].width = 1 - min(0.14, velocities[i].dx / 1400)
-                    velocities[i].dx = -velocities[i].dx * 0.5
+                    velocities[i].dx = -velocities[i].dx * 0.62
                 }
             }
             if positions[i].y < halfH {
                 positions[i].y = halfH
                 if velocities[i].dy < 0 {
                     squeezes[i].height = 1 - min(0.14, -velocities[i].dy / 1400)
-                    velocities[i].dy = -velocities[i].dy * 0.5
+                    velocities[i].dy = -velocities[i].dy * 0.62
                 }
             }
             if positions[i].y > area.height - halfH {
                 positions[i].y = area.height - halfH
                 if velocities[i].dy > 0 {
                     squeezes[i].height = 1 - min(0.14, velocities[i].dy / 1400)
-                    velocities[i].dy = -velocities[i].dy * 0.5
+                    velocities[i].dy = -velocities[i].dy * 0.62
                 }
             }
         }
         // 静止判定：速度全低且重力稳定 -> 停帧，倾斜变化再唤醒
         let maxSpeed = velocities.map { hypot($0.dx, $0.dy) }.max() ?? 0
-        if maxSpeed < 6 { setSettled(true) }
+        if maxSpeed < 4 { setSettled(true) }
     }
 }
