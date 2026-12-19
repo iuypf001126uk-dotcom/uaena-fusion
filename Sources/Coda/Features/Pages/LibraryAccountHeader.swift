@@ -491,14 +491,14 @@ final class FluidAvatarEngine {
             let g = hypot(gravity.dx, gravity.dy) < 0.05 ? CGVector(dx: 0, dy: 1) : gravity
             v.dx += g.dx * 1500 * dt
             v.dy += g.dy * 1500 * dt
-            let damp = pow(0.55, dt)
+            let damp = CGFloat(pow(0.55, Double(dt)))
             v.dx *= damp; v.dy *= damp
             let speed = hypot(v.dx, v.dy)
             if speed > 620 { v.dx *= 620 / speed; v.dy *= 620 / speed }
             velocities[i] = v
             positions[i].x += v.dx * dt
             positions[i].y += v.dy * dt
-            let decay = pow(0.001, dt) // frame-rate independent squeeze decay
+            let decay = CGFloat(pow(0.001, Double(dt))) // frame-rate independent squeeze decay
             squeezes[i] = CGSize(width: 1 + (squeezes[i].width - 1) * decay,
                                  height: 1 + (squeezes[i].height - 1) * decay)
         }
