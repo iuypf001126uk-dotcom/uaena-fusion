@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 #if os(iOS)
 enum IPadChrome {
@@ -794,6 +795,88 @@ private struct CoverRotationBackdrop: UIViewControllerRepresentable {
     }
 }
 
+
+#if os(iOS)
+/// 172 根视图测试版（隔离分支 rootview-test，未合入 main）：根视图订阅切片。
+/// 原先 account/settings/toasts/updater/artworkStore 五个单例以 @StateObject
+/// 挂在根视图，任一 @Published 变化（设置任意项、账号资料、提示、封面色）
+/// 都整树重 diff。本切片只转发根视图 body 真正读到的字段；其余变化不再
+/// 触达根视图。本地自有层（MergeBottomBar、开屏、一起听浮窗、曲谱沉浸
+/// qupuChrome、灵动岛 islandHUD）保持原样。
+@MainActor
+private final class IOSRootChromeSettings: ObservableObject {
+    @Published private(set) var safariCompactBottomBar: Bool
+    @Published private(set) var mergeBottomBar: Bool
+    @Published private(set) var appearance: AppAppearance
+    @Published private(set) var lowPowerMode: Bool
+    @Published private(set) var keepNowPlayingAwake: Bool
+    @Published private(set) var dynamicIslandPullDownEnabled: Bool
+    @Published private(set) var xiangshengVisible: Bool
+    @Published private(set) var qupuVisible: Bool
+    @Published private(set) var showMainWindowAmbientBackground: Bool
+    @Published private(set) var mainWindowAmbientBackgroundIntensity: Double
+
+    private var cancellables: Set<AnyCancellable> = []
+
+    init(settings: SettingsManager = .shared) {
+        safariCompactBottomBar = settings.safariCompactBottomBar
+        mergeBottomBar = settings.mergeBottomBar
+        appearance = settings.appearance
+        lowPowerMode = settings.lowPowerMode
+        keepNowPlayingAwake = settings.keepNowPlayingAwake
+        dynamicIslandPullDownEnabled = settings.dynamicIslandPullDownEnabled
+        xiangshengVisible = settings.xiangshengVisible
+        qupuVisible = settings.qupuVisible
+        showMainWindowAmbientBackground = settings.showMainWindowAmbientBackground
+        mainWindowAmbientBackgroundIntensity = settings.mainWindowAmbientBackgroundIntensity
+        settings.$safariCompactBottomBar.removeDuplicates().sink { [weak self] in self?.safariCompactBottomBar = $0 }.store(in: &cancellables)
+        settings.$mergeBottomBar.removeDuplicates().sink { [weak self] in self?.mergeBottomBar = $0 }.store(in: &cancellables)
+        settings.$appearance.removeDuplicates().sink { [weak self] in self?.appearance = $0 }.store(in: &cancellables)
+        settings.$lowPowerMode.removeDuplicates().sink { [weak self] in self?.lowPowerMode = $0 }.store(in: &cancellables)
+        settings.$keepNowPlayingAwake.removeDuplicates().sink { [weak self] in self?.keepNowPlayingAwake = $0 }.store(in: &cancellables)
+        settings.$dynamicIslandPullDownEnabled.removeDuplicates().sink { [weak self] in self?.dynamicIslandPullDownEnabled = $0 }.store(in: &cancellables)
+        settings.$xiangshengEnabled.combineLatest(settings.$xiangshengRemoteEnabled)
+            .map { $0 && $1 }.removeDuplicates()
+            .sink { [weak self] in self?.xiangshengVisible = $0 }.store(in: &cancellables)
+        settings.$qupuEnabled.combineLatest(settings.$qupuRemoteEnabled)
+            .map { $0 && $1 }.removeDuplicates()
+            .sink { [weak self] in self?.qupuVisible = $0 }.store(in: &cancellables)
+        settings.$showMainWindowAmbientBackground.removeDuplicates().sink { [weak self] in self?.showMainWindowAmbientBackground = $0 }.store(in: &cancellables)
+        settings.$mainWindowAmbientBackgroundIntensity.removeDuplicates().sink { [weak self] in self?.mainWindowAmbientBackgroundIntensity = $0 }.store(in: &cancellables)
+    }
+}
+
+@MainActor
+private final class IOSRootAccountSession: ObservableObject {
+    @Published private(set) var sessionRevision: UUID
+    private var cancellables: Set<AnyCancellable> = []
+    init(account: AccountStore = .shared) {
+        sessionRevision = account.sessionRevision
+        account.$sessionRevision.removeDuplicates()
+            .sink { [weak self] in self?.sessionRevision = $0 }
+            .store(in: &cancellables)
+    }
+}
+
+/// 更新弹窗抽成叶子 modifier：updater 的状态变化只触达这一层。
+private struct IOSRootUpdaterSheet: ViewModifier {
+    @ObservedObject private var updater = IOSUpdater.shared
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: $updater.showSheet) { IOSUpdaterSheet() }
+    }
+}
+
+/// 环境背景抽成叶子：封面色变化只重绘背景层，不再整树重 diff。
+private struct IOSRootAmbientBackground: View {
+    @ObservedObject var artworkStore: NowPlayingArtworkStore
+    let intensity: Double
+    var body: some View {
+        MainWindowAmbientBackground(colors: artworkStore.colors, intensity: intensity)
+            .ignoresSafeArea()
+    }
+}
+#endif
+
 public struct IOSMainWindow: View {
     @Environment(\.scenePhase) private var scenePhase
     // The root observes neither the player nor its chrome flags, so playback
@@ -804,12 +887,15 @@ public struct IOSMainWindow: View {
     // land back with a flash in place of, the mini player. What follows the
     // flags reads them in the `PlayerChrome…` modifiers below.
     private var player: PlayerService { PlayerService.shared }
-    @StateObject private var account = AccountStore.shared
-    @StateObject private var settings = SettingsManager.shared
-    @StateObject private var toasts = ToastCenter.shared
-    @StateObject private var updater = IOSUpdater.shared
-    @StateObject private var artworkStore = NowPlayingArtworkStore()
-    @StateObject private var mergeBottomBarController = MergeBottomBarController()
+    // 172 根视图切片：单例改普通引用（不订阅），根视图只观察切片对象；
+    // artworkStore/mergeBottomBarController 只被叶子观察，改 @State 持有。
+    private var account: AccountStore { AccountStore.shared }
+    private var settings: SettingsManager { SettingsManager.shared }
+    private var toasts: ToastCenter { ToastCenter.shared }
+    @StateObject private var chromeSettings = IOSRootChromeSettings()
+    @StateObject private var accountSession = IOSRootAccountSession()
+    @State private var artworkStore = NowPlayingArtworkStore()
+    @State private var mergeBottomBarController = MergeBottomBarController()
     /// 158 谱页沉浸：曲谱详情打开时收起迷你栏/底栏，只留谱页自己的
     /// 一个底部控制区；返回后恢复。不改 MiniPlayerAccessoryModifier 身份，
     /// 只切 isEnabled（同横屏/Safari 胶囊既有路子，zoom 源不丢）。
@@ -828,13 +914,13 @@ public struct IOSMainWindow: View {
     }
 
     private var usesSafariCompactBar: Bool {
-        UIDevice.current.userInterfaceIdiom == .phone && !isPhoneLandscape && settings.safariCompactBottomBar
+        UIDevice.current.userInterfaceIdiom == .phone && !isPhoneLandscape && chromeSettings.safariCompactBottomBar
     }
 
     /// 底栏二合一（Safari 胶囊开时让位给 Safari，互不影响）。
     private var usesMergeBottomBar: Bool {
         UIDevice.current.userInterfaceIdiom == .phone && !isPhoneLandscape
-            && !settings.safariCompactBottomBar && settings.mergeBottomBar
+            && !chromeSettings.safariCompactBottomBar && chromeSettings.mergeBottomBar
     }
 
     /// 底栏二合一滑动触发：挂在页面容器上（旧版 chromeMergeGesture 同路），
@@ -856,7 +942,7 @@ public struct IOSMainWindow: View {
     /// The app's intended scheme, read on this ancestor so the search-active
     /// tab environment can't invert it (#31).
     private var resolvedColorScheme: ColorScheme {
-        settings.appearance.colorScheme ?? systemColorScheme
+        chromeSettings.appearance.colorScheme ?? systemColorScheme
     }
 
     @State private var selectedTab: IOSTab = .home
@@ -905,26 +991,26 @@ public struct IOSMainWindow: View {
             .modifier(AddToPlaylistPresentation())
             .environmentObject(player)
             .environmentObject(account)
-        .onChange(of: account.sessionRevision) { _ in
+        .onChange(of: accountSession.sessionRevision) { _ in
             homePath = []; searchPath = []; libraryPath = []; xiangshengPath = []; qupuPath = []; togetherPath = []; iPadPath = []
         }
             .environmentObject(settings)
             .environmentObject(toasts)
             .environmentObject(artworkStore)
             .tint(Theme.accent)
-            .preferredColorScheme(settings.appearance.colorScheme)
+            .preferredColorScheme(chromeSettings.appearance.colorScheme)
             // `.preferredColorScheme(nil)` does not reliably hand a fixed theme
             // back to the system; set the windows' own style too.
-            .onAppear { Self.applyWindowStyle(settings.appearance) }
-            .onChange(of: settings.appearance) { Self.applyWindowStyle($0) }
+            .onAppear { Self.applyWindowStyle(chromeSettings.appearance) }
+            .onChange(of: chromeSettings.appearance) { Self.applyWindowStyle($0) }
             .environment(\.openLogin, loginRouter.action { showLogin = true })
             .environment(\.openDestination, destinationRouter.action(openDestination))
             .modifier(PlaybackLifecycle())
             .modifier(PluginInterfaceHost())
-            .modifier(PlayerChromeGate { ScreenAwake(enabled: !settings.lowPowerMode && settings.keepNowPlayingAwake && $0) })
+            .modifier(PlayerChromeGate { ScreenAwake(enabled: !chromeSettings.lowPowerMode && chromeSettings.keepNowPlayingAwake && $0) })
             .task {
                 // Skip eager Metal shader warmup on launch when Low Power Mode is active.
-                guard !settings.lowPowerMode else { return }
+                guard !chromeSettings.lowPowerMode else { return }
                 // Prepare independently of authentication/download setup and page transitions.
                 _ = await ArtworkFlowRenderer.prepared()
             }
@@ -944,9 +1030,7 @@ public struct IOSMainWindow: View {
             .task(id: needsSharedArtwork) {
                 artworkStore.setArtworkNeeded(needsSharedArtwork)
             }
-            .sheet(isPresented: $updater.showSheet) {
-                IOSUpdaterSheet()
-            }
+            .modifier(IOSRootUpdaterSheet())
             .loginSheet(isPresented: $showLogin)
             .modifier(PlayerChromeGate { QuickHubSheetModifier(enabled: !$0, player: player) })
             .modifier(CarPlayDynamicLyricsPromptModifier(player: player))
@@ -954,7 +1038,7 @@ public struct IOSMainWindow: View {
                 StudioQuickHubController.shared.open()
             })
             .background(DynamicIslandPullDownHost(
-                isEnabled: UIDevice.current.userInterfaceIdiom == .phone && settings.dynamicIslandPullDownEnabled
+                isEnabled: UIDevice.current.userInterfaceIdiom == .phone && chromeSettings.dynamicIslandPullDownEnabled
             ) {
                 islandHUD.open()
             })
@@ -967,14 +1051,14 @@ public struct IOSMainWindow: View {
             }
             .overlay { UaenaTogetherFloatingHost().environmentObject(player) }
             .background { UaenaAnnouncementHost() }
-            .onChange(of: settings.xiangshengVisible) { visible in
+            .onChange(of: chromeSettings.xiangshengVisible) { visible in
                 if !visible, selectedTab == .xiangsheng {
                     selectedTab = .home
                     nativeTab = .home
                     pagerTab = .home
                 }
             }
-            .onChange(of: settings.qupuVisible) { visible in
+            .onChange(of: chromeSettings.qupuVisible) { visible in
                 if !visible, selectedTab == .qupu {
                     selectedTab = .home
                     nativeTab = .home
@@ -984,12 +1068,11 @@ public struct IOSMainWindow: View {
             .modifier(FirstLaunchOnboarding())
             .modifier(UaenaSplashOverlay())
             .modifier(PlayerChromeTopOverlay(toasts: toasts))
-            .animation(.spring(duration: 0.3), value: toasts.current)
     }
 
     /// The player loads its own artwork; the shared copy serves the ambient background.
     private var needsSharedArtwork: Bool {
-        settings.showMainWindowAmbientBackground
+        chromeSettings.showMainWindowAmbientBackground
     }
 
     @ViewBuilder
@@ -1047,7 +1130,7 @@ public struct IOSMainWindow: View {
                     .environmentObject(toasts)
                     .environmentObject(artworkStore)
                     .tint(Theme.accent)
-                    .preferredColorScheme(settings.appearance.colorScheme)
+                    .preferredColorScheme(chromeSettings.appearance.colorScheme)
                     .environment(\.openLogin, loginRouter.action { showLogin = true })
                     .environment(\.openDestination, destinationRouter.action(openDestination))
                     // iPadOS 16 does not keep scenePhase current inside a
@@ -1120,12 +1203,11 @@ public struct IOSMainWindow: View {
                     }
                 }
                 .overlay {
-                    if settings.showMainWindowAmbientBackground {
-                        MainWindowAmbientBackground(
-                            colors: artworkStore.colors,
-                            intensity: settings.mainWindowAmbientBackgroundIntensity
+                    if chromeSettings.showMainWindowAmbientBackground {
+                        IOSRootAmbientBackground(
+                            artworkStore: artworkStore,
+                            intensity: chromeSettings.mainWindowAmbientBackgroundIntensity
                         )
-                        .ignoresSafeArea()
                     }
                 }
         }
@@ -1217,9 +1299,9 @@ public struct IOSMainWindow: View {
             // A regular tab: the search field lives in the page, not the bar,
             // and the 精选 playlist shelves sit under it.
             Tab("探索", systemImage: "safari", value: .search) {
-                tabStack(.search) { SearchView(query: "").id(account.sessionRevision) }
+                tabStack(.search) { SearchView(query: "").id(accountSession.sessionRevision) }
             }
-            if settings.xiangshengVisible {
+            if chromeSettings.xiangshengVisible {
                 Tab(value: .xiangsheng) {
                     tabStack(.xiangsheng) { UaenaXiangshengView() }
                 } label: {
@@ -1234,7 +1316,7 @@ public struct IOSMainWindow: View {
                     }
                 }
             }
-            if settings.qupuVisible {
+            if chromeSettings.qupuVisible {
                 Tab("曲谱", systemImage: "music.note.list", value: .qupu) {
                     tabStack(.qupu) { UaenaQupuView() }
                 }
@@ -1267,11 +1349,11 @@ public struct IOSMainWindow: View {
                 let width = proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing
                 ZStack {
                     page(.home, width: width) { tabStack(.home) { HomeView() } }
-                    page(.search, width: width) { tabStack(.search) { SearchView(query: "").id(account.sessionRevision) } }
-                    if settings.xiangshengVisible {
+                    page(.search, width: width) { tabStack(.search) { SearchView(query: "").id(accountSession.sessionRevision) } }
+                    if chromeSettings.xiangshengVisible {
                         page(.xiangsheng, width: width) { tabStack(.xiangsheng) { UaenaXiangshengView() } }
                     }
-                    if settings.qupuVisible {
+                    if chromeSettings.qupuVisible {
                         page(.qupu, width: width) { tabStack(.qupu) { UaenaQupuView() } }
                     }
                     page(.library, width: width) { tabStack(.library) { LibraryView(showLogin: $showLogin) } }
@@ -1781,6 +1863,7 @@ private struct PlayerChromeTopOverlay: ViewModifier {
                     }
                 }
                 .padding(.top, 8)
+                .animation(.spring(duration: 0.3), value: toasts.current)
             }
             .animation(.spring(duration: 0.35), value: chrome.hasCurrentTrack)
     }
